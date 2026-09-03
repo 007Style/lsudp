@@ -1,0 +1,259 @@
+#!/bin/sh
+# lsudp — list all open UDP ports with owning process
+# Usage: lsudp [-h] [-p PORT] [-r]
+# Version: 1.0.0
+#
+# From the minds of IBM Bob & Daneyand...
+
+VERSION='1.0.0'
+
+set -eu
+
+# ---------------------------------------------------------------------------
+# usage
+# ---------------------------------------------------------------------------
+usage() {
+    cat <<EOF
+lsudp $VERSION — list all open UDP ports
+
+USAGE
+    lsudp [-h] [-p PORT] [-r]
+
+OPTIONS
+    -h        Show this help and exit
+    -p PORT   Filter to a specific port number
+    -r        Resolve hostnames (default: numeric addresses only)
+
+OUTPUT
+    Columnar table with one row per open UDP port:
+        PROTO  PORT   STATE  PID    PROCESS
+
+    Sorted ascending by port number.  Color-coded when connected to a TTY:
+    UDP rows are yellow.
+
+REQUIREMENTS
+    POSIX sh, awk, sort; one of: lsof (preferred), ss, netstat
+
+EXAMPLES
+    lsudp
+    lsudp -p 5353
+    lsudp | grep dns
+
+From the minds of IBM Bob & Daneyand...
+EOF
+    exit 0
+}
+
+# ---------------------------------------------------------------------------
+# argument parsing
+# ---------------------------------------------------------------------------
+ONLY_TCP=''
+ONLY_UDP='1'
+LISTEN_ONLY=''
+PORT_FILTER=''
+RESOLVE=''
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h) usage ;;
+        -p)
+            shift
+            if [ $# -eq 0 ]; then
+                printf 'lsudp: -p requires a port number\nTry: lsudp -h\n' >&2
+                exit 1
+            fi
+            PORT_FILTER="$1"; shift ;;
+        -r) RESOLVE='1'; shift ;;
+        --) shift; break ;;
+        -?*) printf 'lsudp: unknown option: %s\nTry: lsudp -h\n' "$1" >&2; exit 1 ;;
+        *)  break ;;
+    esac
+done
+
+# ---------------------------------------------------------------------------
+# backend detection
+# ---------------------------------------------------------------------------
+if command -v lsof >/dev/null 2>&1; then
+    BACKEND='lsof'
+elif command -v ss >/dev/null 2>&1; then
+    BACKEND='ss'
+elif command -v netstat >/dev/null 2>&1; then
+    BACKEND='netstat'
+else
+    printf 'lsudp: no suitable backend found (need lsof, ss, or netstat)\n' >&2
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# data collection — normalized output: proto TAB port TAB state TAB pid TAB process
+# ---------------------------------------------------------------------------
+collect_lsof() {
+    if [ -n "$RESOLVE" ]; then
+        LSOF_ARGS='-i -P'
+    else
+        LSOF_ARGS='-i -P -n'
+    fi
+    # shellcheck disable=SC2086
+    lsof $LSOF_ARGS 2>/dev/null | awk 'NR>1 {
+        cmd=$1; pid=$2
+        proto=tolower($8)
+        if (proto != "tcp" && proto != "udp") next
+        name=$9
+        state="-"
+        if (NF >= 10) {
+            s=$10
+            gsub(/[()]/, "", s)
+            state=s
+        }
+        local_part=name
+        if (name ~ /->/) {
+            split(name, parts, "->")
+            local_part=parts[1]
+        }
+        n=split(local_part, cols, ":")
+        port=cols[n]
+        gsub(/]/, "", port)
+        while (match(cmd, /\\x[0-9a-fA-F][0-9a-fA-F]/)) {
+            hex=substr(cmd, RSTART+2, 2)
+            val=0
+            for (k=1; k<=length(hex); k++) {
+                c=substr(hex, k, 1)
+                if (c ~ /[0-9]/) d=c+0
+                else if (c ~ /[aA]/) d=10
+                else if (c ~ /[bB]/) d=11
+                else if (c ~ /[cC]/) d=12
+                else if (c ~ /[dD]/) d=13
+                else if (c ~ /[eE]/) d=14
+                else d=15
+                val=val*16+d
+            }
+            repl=(val==32) ? " " : "?"
+            sub(/\\x[0-9a-fA-F][0-9a-fA-F]/, repl, cmd)
+        }
+        if (port ~ /^[0-9]+$/) {
+            key=proto "\t" port "\t" state "\t" pid
+            if (!seen[key]++) {
+                print proto "\t" port "\t" state "\t" pid "\t" cmd
+            }
+        }
+    }'
+}
+
+collect_ss() {
+    if [ -n "$RESOLVE" ]; then
+        SS_ARGS='-tunp'
+    else
+        SS_ARGS='-tunp'
+    fi
+    # shellcheck disable=SC2086
+    ss $SS_ARGS 2>/dev/null | awk 'NR>1 {
+        proto=tolower($1)
+        if (proto != "tcp" && proto != "udp") next
+        state=$2
+        if (proto == "udp") state="-"
+        local_addr=$5
+        n=split(local_addr, parts, ":")
+        port=parts[n]
+        if (port+0 == 0 && port != "0") next
+        pid="-"; pname="-"
+        for (i=1; i<=NF; i++) {
+            if ($i ~ /users:/) {
+                f=$i
+                if (match(f, /pid=([0-9]+)/, arr)) pid=arr[1]
+                gsub(/.*users:\(\("/, "", f); gsub(/".*/, "", f)
+                pname=f
+            }
+        }
+        print proto "\t" port "\t" state "\t" pid "\t" pname
+    }'
+}
+
+collect_netstat() {
+    netstat -an 2>/dev/null | awk '
+    /^tcp/ || /^udp/ {
+        proto=tolower($1)
+        gsub(/[46]$/, "", proto)
+        if (proto != "tcp" && proto != "udp") next
+        local_addr=$4
+        n=split(local_addr, parts, ".")
+        port=parts[n]
+        if (port == "*" || port == "") next
+        if (port+0 == 0 && port != "0") next
+        state="-"
+        if (proto == "tcp" && NF >= 6) state=$6
+        print proto "\t" port "\t" state "\t" "-" "\t" "-"
+    }'
+}
+
+case "$BACKEND" in
+    lsof)    RAW_DATA="$(collect_lsof)" ;;
+    ss)      RAW_DATA="$(collect_ss)" ;;
+    netstat) RAW_DATA="$(collect_netstat)" ;;
+esac
+
+# ---------------------------------------------------------------------------
+# filtering
+# ---------------------------------------------------------------------------
+FILTERED_DATA="$(printf '%s\n' "$RAW_DATA" | awk -v only_tcp="$ONLY_TCP" \
+    -v only_udp="$ONLY_UDP" \
+    -v listen_only="$LISTEN_ONLY" \
+    -v port_filter="$PORT_FILTER" \
+    'BEGIN { FS="\t"; OFS="\t" }
+    {
+        if (only_tcp != "" && $1 != "tcp") next
+        if (only_udp != "" && $1 != "udp") next
+        if (listen_only != "" && $3 != "LISTEN") next
+        if (port_filter != "" && $2 != port_filter) next
+        print
+    }' | sort -t'	' -k2,2n)"
+
+# ---------------------------------------------------------------------------
+# output
+# ---------------------------------------------------------------------------
+TOOL='lsudp'
+
+if [ -t 1 ]; then
+    USE_COLOR='1'
+else
+    USE_COLOR=''
+fi
+
+if [ -n "$USE_COLOR" ]; then
+    RESET='\033[0m'
+    BOLD='\033[1m'
+    CYAN='\033[36m'
+    YELLOW='\033[33m'
+    GREEN='\033[32m'
+else
+    RESET=''; BOLD=''; CYAN=''; YELLOW=''; GREEN=''
+fi
+
+printf "${BOLD}%-5s  %-6s  %-11s  %-7s  %s${RESET}\n" \
+    'PROTO' 'PORT' 'STATE' 'PID' 'PROCESS'
+
+ROW_COUNT=0
+while IFS='	' read -r proto port state pid process; do
+    [ -z "$proto" ] && continue
+    ROW_COUNT=$((ROW_COUNT + 1))
+    if [ -n "$USE_COLOR" ]; then
+        case "$proto" in
+            tcp) C="$CYAN" ;;
+            udp) C="$YELLOW" ;;
+            *)   C="$RESET" ;;
+        esac
+        if [ "$state" = 'LISTEN' ]; then
+            C="$GREEN"
+        fi
+        printf "${C}%-5s  %-6s  %-11s  %-7s  %s${RESET}\n" \
+            "$proto" "$port" "$state" "$pid" "$process"
+    else
+        printf '%-5s  %-6s  %-11s  %-7s  %s\n' \
+            "$proto" "$port" "$state" "$pid" "$process"
+    fi
+done <<EOF
+$FILTERED_DATA
+EOF
+
+if [ "$ROW_COUNT" -eq 0 ]; then
+    printf '%s: no matching ports found\n' "$TOOL" >&2
+fi
