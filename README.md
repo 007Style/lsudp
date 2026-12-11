@@ -39,7 +39,7 @@ chmod +x /usr/local/bin/lsudp
 Or grab it directly:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/007Style/lsudp/main/lsudp \
+curl -fsSL https://raw.githubusercontent.com/007Style/lsudp/master/lsudp \
   -o /usr/local/bin/lsudp && chmod +x /usr/local/bin/lsudp
 ```
 
